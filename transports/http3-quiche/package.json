@@ -1,7 +1,7 @@
 {
-  "name": "@fails-components/webtransport-transport-http3-quiche",
-  "version": "1.6.7",
-  "description": "A component to add webtransport support (server and client) to node.js, transport using libquiche",
+  "name": "@gnsx/webtransport-transport-http3-quiche",
+  "version": "1.6.7-gnsx.1",
+  "description": "A component to add webtransport support (server and client) to node.js, transport using libquiche. Genesys fork: sends WebTransport session flow-control credit so WebKit (Safari, iOS) can open streams, and ships its binaries in the package.",
   "exports": {
     ".": {
       "node": "./lib/index.js"
@@ -12,19 +12,33 @@
   },
   "type": "module",
   "types": "./dist/lib/index.d.ts",
+  "files": [
+    "lib",
+    "dist",
+    "build.js",
+    "build_*/Release/webtransport.node",
+    "src",
+    "platform",
+    "CMakeLists.txt",
+    "tsconfig.json",
+    "LICENSE",
+    "LICENSE.chromium",
+    "LICENSE.envoy",
+    "readme.md"
+  ],
   "scripts": {
     "start": "node test/echoserver.js",
-    "install": "node build.js install",
     "dobuild": "node build.js build",
     "rebuild": "node build.js rebuild",
     "rebuild-debug": "node build.js rebuild-debug -D",
     "build-debug": "node build.js build-debug",
     "prebuild": "node build.js prebuild",
-    "lint": "eslint lib"
+    "lint": "eslint lib",
+    "build-from-source": "node build.js install"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fails-components/webtransport.git"
+    "url": "git+https://github.com/directivegames/webtransport.git"
   },
   "keywords": [
     "webtransport"

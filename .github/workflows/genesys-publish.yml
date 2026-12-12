@@ -1,0 +1,94 @@
+# WITH_GENESYS
+# Builds @gnsx/webtransport-transport-http3-quiche for every platform upstream prebuilds, puts all the binaries in
+# one npm package (build_<platform>_<arch>/Release/webtransport.node, which lib/index.js loads first) and publishes
+# it. The package has no install script, so installs never download or compile anything.
+name: Genesys build and publish (http3-quiche)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish to npm (otherwise build and pack only)'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # ubuntu-24.04 (glibc 2.39) links GLIBC_2.38 like upstream's prebuild; the prod base image is trixie (2.41).
+          - { os: ubuntu-24.04, platform: linux_x64 }
+          - { os: ubuntu-24.04-arm, platform: linux_arm64 }
+          - { os: windows-2025, platform: win32_x64 }
+          - { os: macos-15-intel, platform: darwin_x64 }
+          - { os: macos-latest, platform: darwin_arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: transports/http3-quiche
+    steps:
+      - name: Install NASM (BoringSSL assembly on Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: choco install nasm -y
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install
+        working-directory: .
+        run: npm ci --ignore-scripts
+      - name: Build
+        run: npm run dobuild
+      - name: Strip
+        if: runner.os != 'Windows'
+        run: strip ${{ runner.os == 'macOS' && '-x' || '--strip-unneeded' }} build_${{ matrix.platform }}/Release/webtransport.node
+      - name: Smoke test (load the binary)
+        run: node -e "import('./lib/index.js').then(m => console.log('loaded', Object.keys(m.wtrouter).length, 'exports'))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build_${{ matrix.platform }}
+          path: transports/http3-quiche/build_${{ matrix.platform }}/Release/webtransport.node
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: transports/http3-quiche
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+      - name: Install
+        working-directory: .
+        run: npm ci --ignore-scripts
+      - name: Build types
+        working-directory: .
+        run: npm run types
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Place binaries
+        run: |
+          for dir in ../../artifacts/build_*; do
+            name=$(basename "$dir")
+            mkdir -p "$name/Release"
+            cp "$dir/webtransport.node" "$name/Release/webtransport.node"
+          done
+          ls -la build_*/Release
+      - name: Pack
+        run: npm pack --dry-run
+      - name: Publish
+        if: inputs.publish
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+# !WITH_GENESYS
