@@ -1,0 +1,188 @@
+# WITH_GENESYS
+# Daily: if upstream has released a newer @fails-components/webtransport-transport-http3-quiche than the version this
+# fork is built on, merge that release tag into a branch, open a PR against directive and start a dry-run build of it.
+# If the merge needs a person (a conflict outside the version files), open an issue instead. Posts to Slack when it
+# opens a PR or an issue, or fails; a day with nothing new is silent.
+name: Genesys upstream release check
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: genesys-upstream-check
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write       # push the merge branch
+      pull-requests: write  # open the PR
+      issues: write         # open an issue when the merge conflicts
+      actions: write        # start the dry-run build of the branch
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: directive
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Compare with the latest upstream release
+        id: versions
+        run: |
+          upstream=$(npm view @fails-components/webtransport-transport-http3-quiche version)
+          ours=$(node -p "require('./transports/http3-quiche/package.json').version")
+          base=${ours%%-gnsx.*}
+          newer=$(node -e '
+            const [a, b] = process.argv.slice(1).map((v) => v.split(".").map(Number));
+            const d = a.map((x, i) => x - b[i]).find((x) => x !== 0) ?? 0;
+            console.log(d > 0);
+          ' "$upstream" "$base")
+          echo "Upstream $upstream, fork $ours (based on $base), upstream newer: $newer"
+          {
+            echo "upstream=$upstream"
+            echo "ours=$ours"
+            echo "branch=upstream/v$upstream"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$newer" != "true" ]; then
+            echo "action=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Act once per release: skip if a PR (any state) or an open issue already covers it.
+          prs=$(gh pr list --head "upstream/v$upstream" --state all --json number --jq length)
+          issues=$(gh issue list --state open --search "\"Upstream v$upstream\" in:title" --json number --jq length)
+          if [ "$prs" != "0" ] || [ "$issues" != "0" ]; then
+            echo "Upstream v$upstream is already handled by a PR or an open issue."
+            echo "action=none" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=merge" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge the upstream release tag
+        id: merge
+        if: steps.versions.outputs.action == 'merge'
+        env:
+          TAG: v${{ steps.versions.outputs.upstream }}
+          BRANCH: ${{ steps.versions.outputs.branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/fails-components/webtransport.git "refs/tags/$TAG:refs/tags/$TAG"
+          git switch -c "$BRANCH"
+          set +e
+          bash .github/scripts/merge-upstream-release.sh "$TAG" > merge.log 2>&1
+          status=$?
+          set -e
+          cat merge.log
+          if [ "$status" -eq 3 ]; then
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          else
+            git push origin "$BRANCH"
+            echo "result=merged" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the PR and start a dry-run build
+        id: pr
+        if: steps.merge.outputs.result == 'merged'
+        env:
+          UPSTREAM: ${{ steps.versions.outputs.upstream }}
+          OURS: ${{ steps.versions.outputs.ours }}
+          BRANCH: ${{ steps.versions.outputs.branch }}
+        run: |
+          body=$(cat <<EOF
+          Upstream released \`@fails-components/webtransport-transport-http3-quiche\` **$UPSTREAM**; this fork is on \`$OURS\`.
+
+          This branch merges upstream tag \`v$UPSTREAM\` into \`directive\`. Upstream's version files and submodules are taken as they are, and the fork's package.json changes are re-applied (\`.github/scripts/apply-fork-packaging.mjs\`). The version is \`$UPSTREAM-gnsx.0\`.
+
+          Upstream changes: https://github.com/fails-components/webtransport/compare/v${OURS%%-gnsx.*}...v$UPSTREAM
+
+          A dry-run build of this branch (all five platforms, nothing published) has been started: see the **Genesys build and publish (http3-quiche)** runs.
+
+          To release:
+          1. Check the \`WITH_GENESYS\` blocks still make sense against upstream's changes, and merge this PR.
+          2. Run **Genesys build and publish (http3-quiche)** on \`directive\` with \`publish\`, then approve the staged release on npm.
+          3. Run the probe on an iPhone and on Chrome (\`probe/README.md\`).
+          4. Point the engine and the game server base image at \`npm:@gnsx/webtransport-transport-http3-quiche@$UPSTREAM-gnsx.0\`.
+          EOF
+          )
+          url=$(gh pr create --base directive --head "$BRANCH" --title "Merge upstream v$UPSTREAM" --body "$body")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          gh workflow run genesys-publish.yml --ref "$BRANCH" -f publish=false
+
+      - name: Open an issue for the conflicts
+        id: issue
+        if: steps.merge.outputs.result == 'conflict'
+        env:
+          UPSTREAM: ${{ steps.versions.outputs.upstream }}
+          OURS: ${{ steps.versions.outputs.ours }}
+        run: |
+          body=$(cat <<EOF
+          Upstream released \`@fails-components/webtransport-transport-http3-quiche\` **$UPSTREAM**; this fork is on \`$OURS\`.
+
+          Merging upstream tag \`v$UPSTREAM\` into \`directive\` conflicts outside the version files, so it needs a person:
+
+          \`\`\`
+          $(cat merge.log)
+          \`\`\`
+
+          Upstream changes: https://github.com/fails-components/webtransport/compare/v${OURS%%-gnsx.*}...v$UPSTREAM
+
+          To fix: on a branch from \`directive\`, run \`git fetch https://github.com/fails-components/webtransport.git refs/tags/v$UPSTREAM:refs/tags/v$UPSTREAM\` and \`git merge v$UPSTREAM\`, resolve the listed files keeping the \`WITH_GENESYS\` blocks, take upstream's side for the version files and submodules, then run \`node .github/scripts/apply-fork-packaging.mjs $UPSTREAM-gnsx.0\` and \`npm install --package-lock-only --ignore-scripts\`. Open the PR from branch \`upstream/v$UPSTREAM\` so this check stops reporting the release. See GENESYS.md.
+          EOF
+          )
+          url=$(gh issue create --title "Upstream v$UPSTREAM does not merge cleanly" --body "$body")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Slack notification
+        id: slack
+        if: always() && (steps.versions.outputs.action == 'merge' || failure())
+        env:
+          WEBHOOK: ${{ secrets.SLACK_WEBHOOK_GENESYS_DEPLOYMENT }}
+          UPSTREAM: ${{ steps.versions.outputs.upstream }}
+          OURS: ${{ steps.versions.outputs.ours }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::warning::SLACK_WEBHOOK_GENESYS_DEPLOYMENT is not set on this repository, so no Slack message was sent."
+            echo "send=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "send=true" >> "$GITHUB_OUTPUT"
+          if [ "$JOB_STATUS" == "success" ] && [ -n "$PR_URL" ]; then
+            echo "title=🔀 *Upstream WebTransport quiche v$UPSTREAM: merge PR opened*" >> "$GITHUB_OUTPUT"
+            echo "color=good" >> "$GITHUB_OUTPUT"
+            echo "text=The fork is on $OURS. The merge was clean and a dry-run build has started. Review and merge: $PR_URL" >> "$GITHUB_OUTPUT"
+          elif [ "$JOB_STATUS" == "success" ] && [ -n "$ISSUE_URL" ]; then
+            echo "title=⚠️ *Upstream WebTransport quiche v$UPSTREAM does not merge cleanly*" >> "$GITHUB_OUTPUT"
+            echo "color=warning" >> "$GITHUB_OUTPUT"
+            echo "text=The fork is on $OURS. The merge conflicts outside the version files and needs a person: $ISSUE_URL" >> "$GITHUB_OUTPUT"
+          else
+            echo "title=❌ *Upstream WebTransport quiche check failed*" >> "$GITHUB_OUTPUT"
+            echo "color=danger" >> "$GITHUB_OUTPUT"
+            echo "text=The daily check for new upstream releases did not finish." >> "$GITHUB_OUTPUT"
+          fi
+          FIELDS=$(jq -nc --arg upstream "${UPSTREAM:-unknown}" --arg ours "${OURS:-unknown}" '[
+            {title: "Upstream", value: $upstream, short: true},
+            {title: "Fork", value: $ours, short: true}
+          ]')
+          echo "fields_json=$FIELDS" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Slack
+        if: always() && steps.slack.outputs.send == 'true'
+        uses: ./.github/actions/notify-slack
+        with:
+          slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_GENESYS_DEPLOYMENT }}
+          title: ${{ steps.slack.outputs.title }}
+          color: ${{ steps.slack.outputs.color }}
+          text: ${{ steps.slack.outputs.text }}
+          fields_json: ${{ steps.slack.outputs.fields_json }}
+# !WITH_GENESYS

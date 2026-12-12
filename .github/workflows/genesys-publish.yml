@@ -64,6 +64,7 @@ jobs:
     outputs:
       name: ${{ steps.package.outputs.name }}
       version: ${{ steps.package.outputs.version }}
+      stage_id: ${{ steps.stage.outputs.stage_id }}
     defaults:
       run:
         working-directory: transports/http3-quiche
@@ -101,8 +102,13 @@ jobs:
       # The trusted publisher only allows staged publishing: the release goes live once a maintainer approves it
       # with 2FA on npmjs.com or with `npm stage approve <stage-id>` (`npm stage list` shows the id).
       - name: Stage publish
+        id: stage
         if: inputs.publish
-        run: npm stage publish --access public --tag latest
+        run: |
+          set -o pipefail
+          npm stage publish --access public --tag latest | tee stage.log
+          # npm prints "+ <name>@<version> (staged with id <stage-id>)".
+          echo "stage_id=$(grep -o 'staged with id [0-9a-f-]*' stage.log | awk '{print $4}')" >> "$GITHUB_OUTPUT"
 
   # Same notification as the genesys-monorepo publish workflows (.github/actions/notify-slack there).
   notify:
@@ -125,6 +131,9 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
           NAME: ${{ needs.package.outputs.name }}
           VERSION: ${{ needs.package.outputs.version }}
+          STAGE_ID: ${{ needs.package.outputs.stage_id }}
+          # The npm account whose Staged Packages page the approve link opens.
+          NPM_APPROVER: gnsxrocks
         run: |
           if [ -z "$WEBHOOK" ]; then
             echo "::warning::SLACK_WEBHOOK_GENESYS_DEPLOYMENT is not set on this repository, so no Slack message was sent."
@@ -135,7 +144,8 @@ jobs:
           if [ "$BUILD_STATUS" == "success" ] && [ "$PACKAGE_STATUS" == "success" ] && [ "$PUBLISH" == "true" ]; then
             echo "title=✅ *WebTransport quiche staged on npm: approval needed*" >> "$GITHUB_OUTPUT"
             echo "color=good" >> "$GITHUB_OUTPUT"
-            echo "text=${NAME}@${VERSION} is staged. It goes live once a maintainer approves it with 2FA on npmjs.com, or with \`npm stage list\` then \`npm stage approve <stage-id>\`." >> "$GITHUB_OUTPUT"
+            APPROVE_URL="https://www.npmjs.com/settings/${NPM_APPROVER}/staged-packages?filterPackage=$(jq -rn --arg v "$NAME" '$v|@uri')&filterVersion=$(jq -rn --arg v "$VERSION" '$v|@uri')"
+            echo "text=${NAME}@${VERSION} is staged and goes live once a maintainer approves it with 2FA: <${APPROVE_URL}|approve on npmjs.com>, or run \`npm stage approve ${STAGE_ID:-<stage-id>}\`." >> "$GITHUB_OUTPUT"
           elif [ "$BUILD_STATUS" == "success" ] && [ "$PACKAGE_STATUS" == "success" ]; then
             echo "title=✅ *WebTransport quiche build succeeded (dry run)*" >> "$GITHUB_OUTPUT"
             echo "color=good" >> "$GITHUB_OUTPUT"

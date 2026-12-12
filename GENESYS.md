@@ -46,8 +46,8 @@ Tested with the probe (`probe/`, see its README): an iPhone on iOS 27 passes all
 - `.github/workflows/genesys-publish.yml` builds linux x64 and arm64, win32 x64, and darwin x64 and arm64, puts the
   binaries in one package and, when run with `publish`, stages it on npm with trusted publishing (OIDC, no token).
   The trusted publisher (this repository, `genesys-publish.yml`) allows staged publishing only, so a release goes
-  live once a maintainer approves it with 2FA on npmjs.com, or with `npm stage list` then
-  `npm stage approve <stage-id>`.
+  live once a maintainer approves it with 2FA on npmjs.com (the Slack message links the account's Staged Packages
+  page, set by `NPM_APPROVER` in the workflow), or with `npm stage approve <stage-id>`.
 - Every run posts to Slack, like the genesys-monorepo publish workflows (same `notify-slack` action and
   `SLACK_WEBHOOK_GENESYS_DEPLOYMENT` webhook, a secret on this repository). Without the secret the run only warns.
 - `test/package.json` points `@fails-components/webtransport-transport-http3-quiche` at the local
@@ -55,6 +55,17 @@ Tested with the probe (`probe/`, see its README): an iPhone on iOS 27 passes all
 
 ## Updating from upstream
 
-Merge the new upstream release tag into `directive`, keep the `WITH_GENESYS` blocks, set the package version to
-`<upstream version>-gnsx.<n>`, rebuild, and run the probe on an iPhone. Drop the fork once quiche sends session
-credit itself, or once every WebKit version still in use stops needing it.
+`.github/workflows/genesys-upstream-check.yml` runs daily (and by hand). When upstream has published a newer
+`@fails-components/webtransport-transport-http3-quiche` than the version this fork is built on, it merges that
+release tag into branch `upstream/v<version>` with `.github/scripts/merge-upstream-release.sh`, opens a PR against
+`directive`, starts a dry-run build of the branch and posts to Slack. Upstream's release commits bump the version
+files and submodules, so those always conflict: the script takes upstream's side for them and
+`.github/scripts/apply-fork-packaging.mjs` re-applies the fork's package.json changes with version
+`<upstream version>-gnsx.0`. Any other conflict opens an issue instead of a PR. Each release is handled once: a PR
+from `upstream/v<version>` in any state, or an open issue, stops the check from acting on it again.
+
+To release a merge PR: check the `WITH_GENESYS` blocks against upstream's changes, merge the PR, run the publish
+workflow with `publish`, approve on npm, run the probe on an iPhone and on Chrome, then move the engine and the game
+server base image to the new version.
+
+Drop the fork once quiche sends session credit itself, or once every WebKit version still in use stops needing it.
