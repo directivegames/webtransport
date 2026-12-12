@@ -92,5 +92,5 @@ jobs:
         run: npm pack --dry-run
       - name: Publish
         if: inputs.publish
-        run: npm publish --access public
+        run: npm publish --access public --tag latest
 # !WITH_GENESYS
