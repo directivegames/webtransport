@@ -61,8 +61,9 @@ release tag into branch `upstream/v<version>` with `.github/scripts/merge-upstre
 `directive`, starts a dry-run build of the branch and posts to Slack. Upstream's release commits bump the version
 files and submodules, so those always conflict: the script takes upstream's side for them and
 `.github/scripts/apply-fork-packaging.mjs` re-applies the fork's package.json changes with version
-`<upstream version>-gnsx.0`. Any other conflict opens an issue instead of a PR. Each release is handled once: a PR
-from `upstream/v<version>` in any state, or an open issue, stops the check from acting on it again.
+`<upstream version>-gnsx.0`. Any other conflict opens a draft PR that lists the conflicting files and how to finish
+the merge. Each release is handled once: a PR from `upstream/v<version>`, in any state, stops the check from acting on
+it again.
 
 To release a merge PR: check the `WITH_GENESYS` blocks against upstream's changes, merge the PR, run the publish
 workflow with `publish`, approve on npm, run the probe on an iPhone and on Chrome, then move the engine and the game

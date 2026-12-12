@@ -1,8 +1,8 @@
 # WITH_GENESYS
 # Daily: if upstream has released a newer @fails-components/webtransport-transport-http3-quiche than the version this
 # fork is built on, merge that release tag into a branch, open a PR against directive and start a dry-run build of it.
-# If the merge needs a person (a conflict outside the version files), open an issue instead. Posts to Slack when it
-# opens a PR or an issue, or fails; a day with nothing new is silent.
+# If the merge needs a person (a conflict outside the version files), open a draft PR that lists the conflicts
+# instead. Posts to Slack when it opens a PR or fails; a day with nothing new is silent.
 name: Genesys upstream release check
 
 on:
@@ -19,7 +19,6 @@ jobs:
     permissions:
       contents: write       # push the merge branch
       pull-requests: write  # open the PR
-      issues: write         # open an issue when the merge conflicts
       actions: write        # start the dry-run build of the branch
     env:
       GH_TOKEN: ${{ github.token }}
@@ -53,11 +52,10 @@ jobs:
             echo "action=none" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Act once per release: skip if a PR (any state) or an open issue already covers it.
+          # Act once per release: skip if a PR from its branch exists, in any state.
           prs=$(gh pr list --head "upstream/v$upstream" --state all --json number --jq length)
-          issues=$(gh issue list --state open --search "\"Upstream v$upstream\" in:title" --json number --jq length)
-          if [ "$prs" != "0" ] || [ "$issues" != "0" ]; then
-            echo "Upstream v$upstream is already handled by a PR or an open issue."
+          if [ "$prs" != "0" ]; then
+            echo "Upstream v$upstream is already handled by a PR."
             echo "action=none" >> "$GITHUB_OUTPUT"
           else
             echo "action=merge" >> "$GITHUB_OUTPUT"
@@ -80,6 +78,9 @@ jobs:
           set -e
           cat merge.log
           if [ "$status" -eq 3 ]; then
+            # Keep a branch for the draft PR: an empty commit on directive, which the person replaces with the merge.
+            git commit -q --allow-empty -m "Upstream $TAG needs a manual merge"
+            git push origin "$BRANCH"
             echo "result=conflict" >> "$GITHUB_OUTPUT"
           elif [ "$status" -ne 0 ]; then
             exit "$status"
@@ -116,17 +117,18 @@ jobs:
           echo "url=$url" >> "$GITHUB_OUTPUT"
           gh workflow run genesys-publish.yml --ref "$BRANCH" -f publish=false
 
-      - name: Open an issue for the conflicts
-        id: issue
+      - name: Open a draft PR for the conflicts
+        id: conflict
         if: steps.merge.outputs.result == 'conflict'
         env:
           UPSTREAM: ${{ steps.versions.outputs.upstream }}
           OURS: ${{ steps.versions.outputs.ours }}
+          BRANCH: ${{ steps.versions.outputs.branch }}
         run: |
           body=$(cat <<EOF
           Upstream released \`@fails-components/webtransport-transport-http3-quiche\` **$UPSTREAM**; this fork is on \`$OURS\`.
 
-          Merging upstream tag \`v$UPSTREAM\` into \`directive\` conflicts outside the version files, so it needs a person:
+          Merging upstream tag \`v$UPSTREAM\` into \`directive\` conflicts outside the version files, so it needs a person. This branch holds only an empty placeholder commit.
 
           \`\`\`
           $(cat merge.log)
@@ -134,10 +136,15 @@ jobs:
 
           Upstream changes: https://github.com/fails-components/webtransport/compare/v${OURS%%-gnsx.*}...v$UPSTREAM
 
-          To fix: on a branch from \`directive\`, run \`git fetch https://github.com/fails-components/webtransport.git refs/tags/v$UPSTREAM:refs/tags/v$UPSTREAM\` and \`git merge v$UPSTREAM\`, resolve the listed files keeping the \`WITH_GENESYS\` blocks, take upstream's side for the version files and submodules, then run \`node .github/scripts/apply-fork-packaging.mjs $UPSTREAM-gnsx.0\` and \`npm install --package-lock-only --ignore-scripts\`. Open the PR from branch \`upstream/v$UPSTREAM\` so this check stops reporting the release. See GENESYS.md.
+          To fix, on this branch:
+          1. \`git fetch https://github.com/fails-components/webtransport.git refs/tags/v$UPSTREAM:refs/tags/v$UPSTREAM\` and \`git merge v$UPSTREAM\`.
+          2. Resolve the listed files keeping the \`WITH_GENESYS\` blocks; take upstream's side for the version files and submodules.
+          3. \`node .github/scripts/apply-fork-packaging.mjs $UPSTREAM-gnsx.0\` and \`npm install --package-lock-only --ignore-scripts\`, commit, push, and mark this PR ready.
+
+          Then follow "Updating from upstream" in GENESYS.md.
           EOF
           )
-          url=$(gh issue create --title "Upstream v$UPSTREAM does not merge cleanly" --body "$body")
+          url=$(gh pr create --draft --base directive --head "$BRANCH" --title "Merge upstream v$UPSTREAM (conflicts: needs a person)" --body "$body")
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
       - name: Prepare Slack notification
@@ -148,7 +155,7 @@ jobs:
           UPSTREAM: ${{ steps.versions.outputs.upstream }}
           OURS: ${{ steps.versions.outputs.ours }}
           PR_URL: ${{ steps.pr.outputs.url }}
-          ISSUE_URL: ${{ steps.issue.outputs.url }}
+          CONFLICT_URL: ${{ steps.conflict.outputs.url }}
           JOB_STATUS: ${{ job.status }}
         run: |
           if [ -z "$WEBHOOK" ]; then
@@ -161,10 +168,10 @@ jobs:
             echo "title=🔀 *Upstream WebTransport quiche v$UPSTREAM: merge PR opened*" >> "$GITHUB_OUTPUT"
             echo "color=good" >> "$GITHUB_OUTPUT"
             echo "text=The fork is on $OURS. The merge was clean and a dry-run build has started. Review and merge: $PR_URL" >> "$GITHUB_OUTPUT"
-          elif [ "$JOB_STATUS" == "success" ] && [ -n "$ISSUE_URL" ]; then
+          elif [ "$JOB_STATUS" == "success" ] && [ -n "$CONFLICT_URL" ]; then
             echo "title=⚠️ *Upstream WebTransport quiche v$UPSTREAM does not merge cleanly*" >> "$GITHUB_OUTPUT"
             echo "color=warning" >> "$GITHUB_OUTPUT"
-            echo "text=The fork is on $OURS. The merge conflicts outside the version files and needs a person: $ISSUE_URL" >> "$GITHUB_OUTPUT"
+            echo "text=The fork is on $OURS. The merge conflicts outside the version files and needs a person: $CONFLICT_URL" >> "$GITHUB_OUTPUT"
           else
             echo "title=❌ *Upstream WebTransport quiche check failed*" >> "$GITHUB_OUTPUT"
             echo "color=danger" >> "$GITHUB_OUTPUT"
