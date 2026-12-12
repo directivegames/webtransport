@@ -102,6 +102,12 @@ namespace quic
     std::set<Http3ServerBackend::WebTransportRespPromisePtr> pending_proms_;
 
   private:
+    // WITH_GENESYS
+    // Writes WT_MAX_STREAMS (bidi and uni) and WT_MAX_DATA capsules on this
+    // CONNECT stream once the WebTransport session is ready.
+    void SendWebTransportSessionCredit();
+    // !WITH_GENESYS
+
     uint64_t generate_bytes_length_;
     // Whether response headers have already been sent.
     bool response_sent_ = false;

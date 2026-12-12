@@ -26,6 +26,11 @@
 #include "quiche/quic/platform/api/quic_logging.h"
 #include "src/http3serversession.h"
 #include "quiche/http2/core/spdy_protocol.h"
+// WITH_GENESYS
+#include "quiche/common/capsule.h"
+#include "quiche/common/quiche_data_writer.h"
+#include "quiche/web_transport/web_transport.h"
+// !WITH_GENESYS
 
 using quiche::HttpHeaderBlock;
 
@@ -217,6 +222,9 @@ namespace quic
           web_transport()->SetVisitor(std::move(resp->visitor)); 
         }
         web_transport()->HeadersReceived(request_headers_);
+        // WITH_GENESYS
+        SendWebTransportSessionCredit();
+        // !WITH_GENESYS
       }
       else
       {
@@ -468,5 +476,38 @@ namespace quic
   const char *const Http3ServerStream::kErrorResponseBody = "bad";
   const char *const Http3ServerStream::kNotFoundResponseBody =
       "file not found";
+
+  // WITH_GENESYS
+  // Grant the client WebTransport session flow-control credit (WT_MAX_STREAMS
+  // for both stream types and WT_MAX_DATA, draft-ietf-webtrans-http3 section
+  // "Flow Control"). Quiche defines these capsules but never sends them.
+  // WebKit (Safari 26+, every iOS browser) treats a session without this
+  // credit as having none and never opens a stream or sends stream data.
+  // Chrome ignores these capsules. QUIC transport parameters
+  // (initial_max_streams_*, initial_max_data) still bound what is accepted.
+  // See https://github.com/fails-components/webtransport/issues/490.
+  void Http3ServerStream::SendWebTransportSessionCredit()
+  {
+    constexpr uint64_t kMaxStreams = uint64_t{1} << 32;
+    WriteCapsule(quiche::Capsule(quiche::WebTransportMaxStreamsCapsule{
+        webtransport::StreamType::kBidirectional, kMaxStreams}));
+    WriteCapsule(quiche::Capsule(quiche::WebTransportMaxStreamsCapsule{
+        webtransport::StreamType::kUnidirectional, kMaxStreams}));
+
+    // quiche has no struct for WT_MAX_DATA (0x190b4d3d); send it as an unknown
+    // capsule whose payload is a single QUIC varint.
+    constexpr uint64_t kWtMaxDataCapsuleType = 0x190b4d3d;
+    constexpr uint64_t kMaxData = uint64_t{1} << 60;
+    char payload[8];
+    quiche::QuicheDataWriter writer(sizeof(payload), payload);
+    if (!writer.WriteVarInt62(kMaxData))
+    {
+      QUIC_BUG(wt_max_data_capsule) << "Failed to encode WT_MAX_DATA";
+      return;
+    }
+    WriteCapsule(quiche::Capsule::Unknown(
+        kWtMaxDataCapsuleType, absl::string_view(payload, writer.length())));
+  }
+  // !WITH_GENESYS
 
 } // namespace quic
