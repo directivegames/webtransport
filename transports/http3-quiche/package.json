@@ -1,6 +1,6 @@
 {
   "name": "@gnsx/webtransport-transport-http3-quiche",
-  "version": "1.6.7-gnsx.1",
+  "version": "1.6.12-gnsx.0",
   "description": "A component to add webtransport support (server and client) to node.js, transport using libquiche. Genesys fork: sends WebTransport session flow-control credit so WebKit (Safari, iOS) can open streams, and ships its binaries in the package.",
   "exports": {
     ".": {

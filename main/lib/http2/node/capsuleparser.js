@@ -1,10 +1,15 @@
+import { ParserBaseHttp2 } from '../parserbasehttp2.js'
 import {
-  ParserBaseHttp2,
+  lengthVarInt,
   readVarInt,
   readUint32,
-  writeVarInt
-} from '../parserbasehttp2.js'
-import { lengthVarInt } from '../parserbase.js'
+  writeVarInt,
+  advanceBufferToOffset,
+  getUint8ArrayfromBuffer,
+  getUint8ArraysfromBuffer,
+  advanceBufferBy,
+  detachReadBuffers
+} from '../bufferHelper.js'
 
 export class Http2CapsuleParser extends ParserBaseHttp2 {
   /**
@@ -31,37 +36,46 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
       streamReceiveWindowSizeLimit
     })
     this.mode = 's' // capsule start
-    /** @type {Buffer|undefined} */
-    this.saveddata = undefined
-    /** @type {Number|undefined} */
-    this.rtype = undefined
+    this.bufferstate = {
+      /** @type {number} */
+      offset: 0,
+      /** @type {number} */
+      size: 0,
+      /** @type {Uint8Array[]} */
+      buffer: [],
+      /** @type {number} */
+      curBuf: 0,
+      /** @type {number} */
+      curBufOffset: 0
+    }
+    /** @type {boolean|undefined} */
+    this.rfin = undefined
+    this.remainlength = 0
   }
 
   /**
-   * @param {Buffer} data
+   * @param {Uint8Array[]} data
    */
   parseData(data) {
-    let cdata = data
-    if (this.saveddata) {
-      cdata = Buffer.concat([this.saveddata, cdata])
-      delete this.saveddata
-    }
-    const bufferstate = { offset: 0, size: cdata.length, buffer: cdata }
+    const bufferstate = this.bufferstate
+    bufferstate.buffer.push(...data)
+    bufferstate.size += data.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+
     while (bufferstate.size - bufferstate.offset > 0) {
       switch (this.mode) {
         case 's':
           {
-            const capsulestart =
-              bufferstate.offset + bufferstate.buffer.byteOffset
-            const capsulemaxlength =
-              bufferstate.buffer.byteLength - bufferstate.offset
+            const capsulestart = bufferstate.offset
+            const capsuleCurBuf = bufferstate.curBuf
+            const capsuleCurBufOffset = bufferstate.curBufOffset
+            const capsuleSize = bufferstate.size
             // we are at capsule start
             if (bufferstate.size < 2 + bufferstate.offset) {
-              this.saveddata = Buffer.from(
-                bufferstate.buffer.buffer,
-                capsulestart,
-                capsulemaxlength
-              )
+              bufferstate.offset = capsulestart
+              bufferstate.curBuf = capsuleCurBuf
+              bufferstate.curBufOffset = capsuleCurBufOffset
+              bufferstate.size = capsuleSize
+              detachReadBuffers(bufferstate)
               return
             }
             const rtype = readVarInt(bufferstate)
@@ -69,21 +83,21 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
               typeof rtype === 'undefined' ||
               bufferstate.size < 1 + bufferstate.offset
             ) {
-              this.saveddata = Buffer.from(
-                bufferstate.buffer.buffer,
-                capsulestart,
-                capsulemaxlength
-              )
+              bufferstate.offset = capsulestart
+              bufferstate.curBuf = capsuleCurBuf
+              bufferstate.curBufOffset = capsuleCurBufOffset
+              bufferstate.size = capsuleSize
+              detachReadBuffers(bufferstate)
               return
             }
             const type = Number(rtype)
             const rlength = readVarInt(bufferstate)
             if (typeof rlength === 'undefined') {
-              this.saveddata = Buffer.from(
-                bufferstate.buffer.buffer,
-                capsulestart,
-                capsulemaxlength
-              )
+              bufferstate.offset = capsulestart
+              bufferstate.curBuf = capsuleCurBuf
+              bufferstate.curBufOffset = capsuleCurBufOffset
+              bufferstate.size = capsuleSize
+              detachReadBuffers(bufferstate)
               return
             }
             const length = Number(rlength)
@@ -114,11 +128,11 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
               return
             }
             if (bufferstate.size < checklength + bufferstate.offset) {
-              this.saveddata = Buffer.from(
-                bufferstate.buffer.buffer,
-                capsulestart,
-                capsulemaxlength
-              )
+              bufferstate.offset = capsulestart
+              bufferstate.curBuf = capsuleCurBuf
+              bufferstate.curBufOffset = capsuleCurBufOffset
+              bufferstate.size = capsuleSize
+              detachReadBuffers(bufferstate)
               return
             }
             let streamid
@@ -167,19 +181,17 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
                     const fin =
                       type === Http2CapsuleParser.WT_STREAM_WFIN &&
                       bufferstate.size >= length + offsetbegin
-                    if (fin) object.onFin()
                     object.recvData({
                       data:
                         offsetend - bufferstate.offset > 0
-                          ? new Uint8Array(
-                              bufferstate.buffer.buffer,
-                              bufferstate.buffer.byteOffset +
-                                bufferstate.offset,
+                          ? getUint8ArraysfromBuffer(
+                              bufferstate,
                               offsetend - bufferstate.offset
                             )
                           : undefined,
                       fin
                     })
+                    if (fin) object.onFin()
                   }
                 }
                 break
@@ -228,9 +240,8 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
                   const code = readUint32(bufferstate) || 0
                   const decoder = new TextDecoder()
                   const reason = decoder.decode(
-                    new Uint8Array(
-                      bufferstate.buffer.buffer,
-                      bufferstate.buffer.byteOffset + bufferstate.offset,
+                    getUint8ArrayfromBuffer(
+                      bufferstate,
                       offsetend - bufferstate.offset
                     )
                   )
@@ -242,11 +253,11 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
                 break
               case Http2CapsuleParser.DATAGRAM:
                 this.session.jsobj.onDatagramReceived({
-                  datagram: new Uint8Array(
-                    bufferstate.buffer.buffer,
-                    bufferstate.buffer.byteOffset + bufferstate.offset,
-                    offsetend - bufferstate.offset
-                  )
+                  datagram:
+                    getUint8ArrayfromBuffer(
+                      bufferstate,
+                      offsetend - bufferstate.offset
+                    ) || new Uint8Array(0)
                 })
                 break
               default:
@@ -256,12 +267,12 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
             if (bufferstate.size < length + offsetbegin) {
               this.remainlength = length + offsetbegin - bufferstate.size
               this.mode = 'c'
-              if (streamid) {
+              if (typeof streamid !== 'undefined') {
                 this.rstreamid = streamid
                 this.rfin = type === Http2CapsuleParser.WT_STREAM_WFIN
               }
             }
-            bufferstate.offset = offsetend
+            advanceBufferToOffset(bufferstate, offsetend)
           }
           break
         case 'c':
@@ -270,28 +281,22 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
               bufferstate.size - bufferstate.offset,
               this.remainlength
             )
-            if (this.rstreamid) {
+            if (typeof this.rstreamid !== 'undefined') {
               // TODO submitData
               const object = this.wtstreams.get(this.rstreamid)
-              const fin =
-                this.rtype === Http2CapsuleParser.WT_STREAM_WFIN &&
-                this.remainlength === clength
+              const fin = !!this.rfin && this.remainlength === clength
               // TODO submit data
               if (object) {
-                if (fin) object.onFin()
                 object.recvData({
-                  data: new Uint8Array(
-                    bufferstate.buffer.buffer,
-                    bufferstate.buffer.byteOffset + bufferstate.offset,
-                    clength
-                  ),
+                  data: getUint8ArraysfromBuffer(bufferstate, clength),
                   fin
                 })
+                if (fin) object.onFin()
               }
             }
 
             this.remainlength = this.remainlength - clength
-            bufferstate.offset += clength
+            advanceBufferBy(bufferstate, clength)
             if (this.remainlength === 0) {
               this.mode = 's'
               delete this.rfin
@@ -301,6 +306,7 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
           break
       }
     }
+    detachReadBuffers(bufferstate)
   }
 
   /**
@@ -312,8 +318,14 @@ export class Http2CapsuleParser extends ParserBaseHttp2 {
     let headlength = length
     if (payload) length += payload.byteLength
     headlength += lengthVarInt(length) + lengthVarInt(type)
-    const cdata = Buffer.alloc(headlength)
-    const bufferstate = { offset: 0, size: cdata.length, buffer: cdata }
+    const cdata = new Uint8Array(headlength)
+    const bufferstate = {
+      offset: 0,
+      size: cdata.length,
+      buffer: [cdata],
+      curBuf: 0,
+      curBufOffset: 0
+    }
     writeVarInt(bufferstate, type)
     writeVarInt(bufferstate, length)
     for (const ind in headerVints) writeVarInt(bufferstate, headerVints[ind])
