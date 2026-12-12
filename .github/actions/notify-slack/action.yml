@@ -1,0 +1,112 @@
+name: Notify Slack
+description: Post a Slack workflow notification with metadata and failed job/step links only
+
+inputs:
+  slack_webhook_url:
+    description: Slack incoming webhook URL
+    required: true
+  title:
+    description: Attachment title (Slack mrkdwn)
+    required: true
+  color:
+    description: Attachment color (good, warning, danger, or hex)
+    required: true
+  text:
+    description: Optional attachment body text
+    required: false
+    default: ''
+  fields_json:
+    description: JSON array of Slack attachment fields (metadata only)
+    required: false
+    default: '[]'
+  include_cancelled:
+    description: Include cancelled jobs and steps in the failure list
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Format failed jobs and steps
+      id: failed
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INCLUDE_CANCELLED: ${{ inputs.include_cancelled }}
+      run: |
+        set -euo pipefail
+        FAILED_STEPS=$(node "$GITHUB_WORKSPACE/.github/scripts/format-failed-actions.mjs" || true)
+        {
+          echo "failed_steps<<EOF"
+          printf '%s\n' "$FAILED_STEPS"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Format workflow duration
+      id: duration
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        RUN_DATA=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq '{started: .run_started_at, updated: .updated_at}')
+        DURATION_SEC=$(node -e '
+          const data = JSON.parse(process.argv[1]);
+          const start = Date.parse(data.started);
+          const end = Date.parse(data.updated);
+          if (!Number.isFinite(start) || !Number.isFinite(end)) {
+            process.exit(1);
+          }
+          process.stdout.write(String(Math.max(0, Math.floor((end - start) / 1000))));
+        ' "$RUN_DATA")
+        HOURS=$((DURATION_SEC / 3600))
+        MINUTES=$(((DURATION_SEC % 3600) / 60))
+        SECONDS=$((DURATION_SEC % 60))
+        if [ "$HOURS" -gt 0 ]; then
+          FORMATTED="${HOURS}h ${MINUTES}m ${SECONDS}s"
+        elif [ "$MINUTES" -gt 0 ]; then
+          FORMATTED="${MINUTES}m ${SECONDS}s"
+        else
+          FORMATTED="${SECONDS}s"
+        fi
+        echo "formatted=$FORMATTED" >> "$GITHUB_OUTPUT"
+
+    - name: Notify Slack
+      shell: bash
+      env:
+        SLACK_WEBHOOK_URL: ${{ inputs.slack_webhook_url }}
+        TITLE: ${{ inputs.title }}
+        COLOR: ${{ inputs.color }}
+        TEXT: ${{ inputs.text }}
+        FIELDS_JSON: ${{ inputs.fields_json }}
+        FAILED_STEPS: ${{ steps.failed.outputs.failed_steps }}
+        RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        FIELDS=$(echo "$FIELDS_JSON" | jq -c '.')
+        DURATION_FIELD=$(jq -nc --arg value "${{ steps.duration.outputs.formatted }}" '[{title: "Duration", value: $value, short: true}]')
+        FIELDS=$(jq -nc --argjson base "$FIELDS" --argjson duration "$DURATION_FIELD" '$base + $duration')
+        if [ -n "${FAILED_STEPS//[[:space:]]/}" ]; then
+          FAILED_FIELD=$(jq -nc --arg value "$FAILED_STEPS" '[{title: "Failed steps", value: $value, short: false}]')
+          FIELDS=$(jq -nc --argjson base "$FIELDS" --argjson failed "$FAILED_FIELD" '$base + $failed')
+        fi
+        PAYLOAD=$(jq -nc \
+          --arg color "$COLOR" \
+          --arg title "$TITLE" \
+          --arg text "$TEXT" \
+          --argjson fields "$FIELDS" \
+          --arg run_url "$RUN_URL" \
+          '{
+            attachments: [{
+              color: $color,
+              title: $title,
+              text: (if $text == "" then null else $text end),
+              fields: $fields,
+              footer: "GitHub Actions",
+              footer_icon: "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
+              actions: [{type: "button", text: "View Workflow", url: $run_url}]
+            }]
+          }')
+        curl -fsS -X POST "$SLACK_WEBHOOK_URL" \
+          -H 'Content-Type: application/json' \
+          -d "$PAYLOAD"

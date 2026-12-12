@@ -48,6 +48,8 @@ Tested with the probe (`probe/`, see its README): an iPhone on iOS 27 passes all
   The trusted publisher (this repository, `genesys-publish.yml`) allows staged publishing only, so a release goes
   live once a maintainer approves it with 2FA on npmjs.com, or with `npm stage list` then
   `npm stage approve <stage-id>`.
+- Every run posts to Slack, like the genesys-monorepo publish workflows (same `notify-slack` action and
+  `SLACK_WEBHOOK_GENESYS_DEPLOYMENT` webhook, a secret on this repository). Without the secret the run only warns.
 - `test/package.json` points `@fails-components/webtransport-transport-http3-quiche` at the local
   `transports/http3-quiche` (the package's own name changed), so the tests and the probe run the local build.
 

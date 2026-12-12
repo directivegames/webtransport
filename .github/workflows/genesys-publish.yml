@@ -61,11 +61,19 @@ jobs:
     permissions:
       contents: read
       id-token: write  # npm trusted publishing (OIDC): no token secret, staged publishing only
+    outputs:
+      name: ${{ steps.package.outputs.name }}
+      version: ${{ steps.package.outputs.version }}
     defaults:
       run:
         working-directory: transports/http3-quiche
     steps:
       - uses: actions/checkout@v5
+      - name: Read package name and version
+        id: package
+        run: |
+          echo "name=$(node -p "require('./package.json').name")" >> "$GITHUB_OUTPUT"
+          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -95,4 +103,63 @@ jobs:
       - name: Stage publish
         if: inputs.publish
         run: npm stage publish --access public --tag latest
+
+  # Same notification as the genesys-monorepo publish workflows (.github/actions/notify-slack there).
+  notify:
+    needs: [build, package]
+    runs-on: ubuntu-latest
+    if: always()
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - name: Prepare Slack notification
+        id: slack
+        env:
+          WEBHOOK: ${{ secrets.SLACK_WEBHOOK_GENESYS_DEPLOYMENT }}
+          BUILD_STATUS: ${{ needs.build.result }}
+          PACKAGE_STATUS: ${{ needs.package.result }}
+          PUBLISH: ${{ inputs.publish }}
+          NAME: ${{ needs.package.outputs.name }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::warning::SLACK_WEBHOOK_GENESYS_DEPLOYMENT is not set on this repository, so no Slack message was sent."
+            echo "send=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "send=true" >> "$GITHUB_OUTPUT"
+          if [ "$BUILD_STATUS" == "success" ] && [ "$PACKAGE_STATUS" == "success" ] && [ "$PUBLISH" == "true" ]; then
+            echo "title=✅ *WebTransport quiche staged on npm: approval needed*" >> "$GITHUB_OUTPUT"
+            echo "color=good" >> "$GITHUB_OUTPUT"
+            echo "text=${NAME}@${VERSION} is staged. It goes live once a maintainer approves it with 2FA on npmjs.com, or with \`npm stage list\` then \`npm stage approve <stage-id>\`." >> "$GITHUB_OUTPUT"
+          elif [ "$BUILD_STATUS" == "success" ] && [ "$PACKAGE_STATUS" == "success" ]; then
+            echo "title=✅ *WebTransport quiche build succeeded (dry run)*" >> "$GITHUB_OUTPUT"
+            echo "color=good" >> "$GITHUB_OUTPUT"
+            echo "text=All platforms built and ${NAME}@${VERSION} packed; nothing was staged on npm." >> "$GITHUB_OUTPUT"
+          else
+            echo "title=❌ *WebTransport quiche build or publish failed*" >> "$GITHUB_OUTPUT"
+            echo "color=danger" >> "$GITHUB_OUTPUT"
+            echo "text=${NAME:-@gnsx/webtransport-transport-http3-quiche} was not staged on npm." >> "$GITHUB_OUTPUT"
+          fi
+          FIELDS=$(jq -nc \
+            --arg version "${VERSION:-unknown}" \
+            --arg branch "${{ github.ref_name }}" \
+            '[
+              {title: "Version", value: $version, short: true},
+              {title: "Branch", value: $branch, short: true}
+            ]')
+          echo "fields_json=$FIELDS" >> "$GITHUB_OUTPUT"
+      - name: Notify Slack
+        if: steps.slack.outputs.send == 'true'
+        uses: ./.github/actions/notify-slack
+        with:
+          slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_GENESYS_DEPLOYMENT }}
+          title: ${{ steps.slack.outputs.title }}
+          color: ${{ steps.slack.outputs.color }}
+          text: ${{ steps.slack.outputs.text }}
+          fields_json: ${{ steps.slack.outputs.fields_json }}
 # !WITH_GENESYS
