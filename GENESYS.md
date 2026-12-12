@@ -44,7 +44,9 @@ Tested with the probe (`probe/`, see its README): an iPhone on iOS 27 passes all
   before anything else. It has no `install` script, so installs never download or compile anything and pnpm needs no
   build approval for it. `npm run build-from-source` in `transports/http3-quiche` still builds from source.
 - `.github/workflows/genesys-publish.yml` builds linux x64 and arm64, win32 x64, and darwin x64 and arm64, puts the
-  binaries in one package, and publishes it when run with `publish`.
+  binaries in one package, and publishes it when run with `publish`. It publishes with npm trusted publishing
+  (OIDC), so it needs no token: the package's npm settings must name this repository and `genesys-publish.yml` as a
+  trusted publisher.
 - `test/package.json` points `@fails-components/webtransport-transport-http3-quiche` at the local
   `transports/http3-quiche` (the package's own name changed), so the tests and the probe run the local build.
 

@@ -58,6 +58,9 @@ jobs:
   package:
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write  # npm trusted publishing (OIDC): no token secret
     defaults:
       run:
         working-directory: transports/http3-quiche
@@ -66,6 +69,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+          check-latest: true
           registry-url: https://registry.npmjs.org/
       - name: Install
         working-directory: .
@@ -89,6 +93,4 @@ jobs:
       - name: Publish
         if: inputs.publish
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 # !WITH_GENESYS
