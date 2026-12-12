@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebTransport probe</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --card: #f6f8fa;
+    --ok: #1a7f37; --bad: #cf222e; --wait: #9a6700;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --line: #30363d; --card: #161b22;
+      --ok: #3fb950; --bad: #f85149; --wait: #d29922; }
+  }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, -apple-system, sans-serif;
+    margin: 0 auto; max-width: 980px; padding: 24px 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .lead { color: var(--muted); margin: 0 0 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 8px; }
+  .step { color: var(--muted); font-weight: 400; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--wait); } .muted { color: var(--muted); }
+  #qr { background: #fff; border-radius: 8px; display: inline-block; padding: 8px; margin: 4px 0 8px; }
+  #qr svg { display: block; width: 240px; height: 240px; }
+  code, .mono { font: 12.5px ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+  button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--fg); cursor: pointer; }
+  .verdict { border-left: 4px solid var(--line); padding: 8px 12px; margin: 0 0 10px; background: var(--bg); border-radius: 6px; }
+  .verdict.pass { border-color: var(--ok); } .verdict.fail { border-color: var(--bad); }
+  .verdict .ua { color: var(--muted); font-size: 12.5px; }
+  pre#log { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 0;
+    max-height: 360px; overflow: auto; white-space: pre-wrap; font: 12px/1.45 ui-monospace, Consolas, monospace; }
+  ol { margin: 0; padding-left: 20px; }
+</style>
+</head>
+<body>
+<h1>WebTransport probe</h1>
+<p class="lead">Checks whether a phone's browser can reach the game-server WebTransport stack. Results show up here as they arrive.</p>
+
+<div class="grid">
+  <div class="card" id="firewall-card">
+    <h2><span class="step">1.</span> Let the phone in</h2>
+    <div id="firewall"></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">2.</span> Scan with the iPhone camera</h2>
+    <div id="phone"></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h2><span class="step">3.</span> Results</h2>
+  <div id="verdicts"><p class="muted">No phone has run the probe yet.</p></div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h2>Server log</h2>
+  <pre id="log"></pre>
+  <p class="muted" style="margin:8px 0 0">Remove the firewall rule when you are done: <code id="remove"></code></p>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let lastQrUrl = null;
+let lastEventSeq = 0;
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+let lastFirewall = null;
+
+function renderFirewall(state) {
+  if (state.firewall === lastFirewall) return;
+  lastFirewall = state.firewall;
+  const el = $('firewall');
+  if (state.firewall === 'not-windows') {
+    $('firewall-card').style.display = 'none';
+    return;
+  }
+  const lines = {
+    checking: '<p class="wait">Checking the Windows firewall…</p>',
+    open: `<p class="ok">✓ UDP ${state.wtPort} is open for the phone (rule added by this probe).</p>`,
+    unknown: `<p class="wait">Could not read the firewall rules. If the phone cannot connect, add the rule below.</p>`,
+    missing: `<p class="bad">Windows will drop the phone's UDP packets on port ${state.wtPort}.</p>`,
+  };
+  const button = state.firewall === 'open' || state.firewall === 'checking' ? ''
+    : '<p><button id="open-firewall">Open the firewall</button> <span class="muted">Windows asks for admin rights.</span></p>'
+      + `<p class="muted">Or in an admin PowerShell:<br><code>${escapeHtml(state.firewallAddCommand)}</code></p>`;
+  el.innerHTML = (lines[state.firewall] ?? '') + button;
+  const open = $('open-firewall');
+  if (open) {
+    open.onclick = async () => {
+      open.disabled = true;
+      open.textContent = 'Waiting for the admin prompt…';
+      await fetch('firewall', { method: 'POST', headers: { 'x-probe-dashboard': '1' } });
+    };
+  }
+}
+
+function renderPhone(state) {
+  const el = $('phone');
+  const wifi = `<p class="muted">The phone must be on the same Wi-Fi as this computer: it connects to <code>${escapeHtml(state.wtUrl)}</code>.</p>`;
+  if (state.tunnel === 'off') {
+    el.innerHTML = '<p class="wait">The tunnel is off (<code>--no-tunnel</code>), so a phone cannot open the probe: '
+      + 'WebTransport only runs on https pages.</p>'
+      + `<p>On this computer: <a href="${escapeHtml(state.localPageUrl)}" target="_blank">${escapeHtml(state.localPageUrl)}</a></p>`;
+    lastQrUrl = null;
+    return;
+  }
+  if (state.tunnel === 'failed' && !state.phoneUrl) {
+    el.innerHTML = '<p class="bad">The Cloudflare tunnel did not start. Check that <code>cloudflared</code> is installed; the server log says why.</p>';
+    return;
+  }
+  if (!state.phoneUrl) {
+    el.innerHTML = '<p class="wait">Starting the Cloudflare tunnel…</p>' + wifi;
+    return;
+  }
+  if (lastQrUrl === state.phoneUrl) return;
+  lastQrUrl = state.phoneUrl;
+  let qr = '';
+  if (typeof qrcode === 'function') {
+    const code = qrcode(0, 'M');
+    code.addData(state.phoneUrl);
+    code.make();
+    qr = `<div id="qr">${code.createSvgTag({ cellSize: 6, margin: 2, scalable: true })}</div>`;
+  } else {
+    qr = '<p class="wait">The QR library did not load (offline?). Type the address below on the phone.</p>';
+  }
+  el.innerHTML = qr
+    + `<p class="mono"><a href="${escapeHtml(state.phoneUrl)}" target="_blank">${escapeHtml(state.phoneUrl)}</a></p>`
+    + '<p class="muted">Open it in Safari. A new tunnel can take a few seconds to resolve; reload if the page does not load.</p>'
+    + wifi;
+}
+
+function renderResults(state) {
+  const reports = state.events.filter((e) => e.kind === 'report');
+  if (reports.length) {
+    $('verdicts').innerHTML = reports.slice().reverse().map((e) => {
+      const [first, ua] = e.text.split('\n');
+      const cls = /^Works/.test(e.verdict ?? '') ? 'pass' : 'fail';
+      return `<div class="verdict ${cls}"><strong>${escapeHtml(e.verdict ?? first)}</strong>`
+        + `<div class="ua">${escapeHtml(e.time.slice(11, 19))} · ${escapeHtml((ua ?? '').trim())}</div></div>`;
+    }).join('');
+  }
+  const newest = state.events.length ? state.events[state.events.length - 1].seq : 0;
+  if (newest !== lastEventSeq) {
+    lastEventSeq = newest;
+    const log = $('log');
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+    log.textContent = state.events.map((e) => `${e.time.slice(11, 19)}  ${e.text}`).join('\n');
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  }
+  $('remove').textContent = state.firewallRemoveCommand;
+}
+
+async function poll() {
+  try {
+    const state = await (await fetch('state', { cache: 'no-store' })).json();
+    renderFirewall(state);
+    renderPhone(state);
+    renderResults(state);
+  } catch {
+    $('log').textContent = 'The probe server is not running.';
+  }
+  setTimeout(poll, 1000);
+}
+
+void poll();
+</script>
+</body>
+</html>

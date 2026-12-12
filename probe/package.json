@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "WebTransport probe for this repository's HTTP/3 server. Run it with `npm run probe` from the repository root."
+}

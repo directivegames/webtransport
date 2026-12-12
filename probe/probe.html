@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebTransport probe</title>
+<style>
+  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #cf222e; --wait: #9a6700; --muted: #6e7781; --line: #8884; }
+  body { font: 16px/1.45 -apple-system, system-ui, sans-serif; margin: 0 auto; max-width: 760px; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .card { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 0 0 12px; }
+  #verdict { border-width: 2px; }
+  #verdict.ok { border-color: var(--ok); } #verdict.bad { border-color: var(--bad); } #verdict.wait { border-color: var(--wait); }
+  #verdict h2 { font-size: 19px; margin: 0 0 6px; }
+  #verdict p { margin: 0; }
+  .row { display: flex; gap: 8px; align-items: baseline; }
+  .name { font-weight: 600; flex: 1; font-size: 14px; }
+  .outcome { font-weight: 700; font-size: 14px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--wait); } .skip { color: var(--muted); }
+  .detail { margin-top: 4px; overflow-wrap: anywhere; font-size: 14px; }
+  .steps { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 14px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0 2px; }
+  input { width: 100%; box-sizing: border-box; font: 13px ui-monospace, monospace; padding: 6px; }
+  button { font: inherit; padding: 10px 16px; margin: 10px 8px 0 0; border-radius: 10px; border: 1px solid #8886; }
+  #status { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>WebTransport probe</h1>
+
+<div class="card wait" id="verdict"><h2>Testing…</h2><p>This takes up to 30 seconds.</p></div>
+
+<div id="tests"></div>
+
+<div class="card">
+  <button id="run">Run again</button>
+  <button id="copy">Copy report</button>
+  <div id="status"></div>
+  <details style="margin-top:12px">
+    <summary>Browser details and another server</summary>
+    <dl id="env" style="margin-top:8px"></dl>
+    <label for="url">WebTransport URL</label>
+    <input id="url" autocomplete="off" spellcheck="false">
+    <label for="hash">Certificate sha-256 (base64)</label>
+    <input id="hash" autocomplete="off" spellcheck="false">
+  </details>
+</div>
+
+<script>
+const CONFIG = __PROBE_CONFIG__;
+/** How long each connect may take before it counts as hung. */
+const READY_TIMEOUT_MS = 10000;
+const ECHO_TIMEOUT_MS = 4000;
+
+const $ = (id) => document.getElementById(id);
+$('url').value = CONFIG.url;
+$('hash').value = CONFIG.hash;
+
+let lastReport = null;
+
+function environment() {
+  return {
+    userAgent: navigator.userAgent,
+    isSecureContext: window.isSecureContext,
+    webTransport: typeof WebTransport,
+    page: location.origin,
+  };
+}
+
+function showEnvironment(env) {
+  const rows = [
+    ['Browser', env.userAgent],
+    ['Secure context', String(env.isSecureContext)],
+    ['typeof WebTransport', env.webTransport],
+    ['Page', env.page],
+  ];
+  $('env').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join('');
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+function base64ToBytes(text) {
+  const raw = atob(text.trim());
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+function describe(error) {
+  if (error && typeof error === 'object') {
+    const parts = [error.name, error.message].filter(Boolean);
+    if ('source' in error && error.source) parts.push(`source=${error.source}`);
+    if ('streamErrorCode' in error && error.streamErrorCode != null) parts.push(`streamErrorCode=${error.streamErrorCode}`);
+    return parts.join(': ') || JSON.stringify(error);
+  }
+  return String(error);
+}
+
+/** Resolves with `{ value }`, `{ error }` or `{ timeout: true }`, whichever comes first. */
+function settle(promise, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ timeout: true }), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve({ value }); },
+      (error) => { clearTimeout(timer); resolve({ error }); },
+    );
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function renderTest(test) {
+  let card = $(`test-${test.key}`);
+  if (!card) {
+    card = document.createElement('div');
+    card.className = 'card';
+    card.id = `test-${test.key}`;
+    $('tests').appendChild(card);
+  }
+  const cls = { pass: 'ok', fail: 'bad', running: 'wait', expected: 'ok' }[test.outcome] ?? 'wait';
+  card.innerHTML = `
+    <div class="row"><span class="name">${escapeHtml(test.name)}</span>
+      <span class="outcome ${cls}">${escapeHtml(test.outcome)}</span></div>
+    ${test.detail ? `<div class="detail">${escapeHtml(test.detail)}</div>` : ''}
+    ${test.steps.length ? `<ol class="steps">${test.steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>` : ''}`;
+}
+
+function newTest(key, name) {
+  const t0 = performance.now();
+  const test = { key, name, outcome: 'running', detail: '', steps: [], timedOut: false, rejected: false, threw: false };
+  test.step = (text) => { test.steps.push(`${Math.round(performance.now() - t0)} ms  ${text}`); renderTest(test); };
+  renderTest(test);
+  return test;
+}
+
+/** What this server logged after `since`, or null when the page is not served by the probe server. */
+async function serverEvents(since) {
+  try {
+    const res = await fetch(`events?since=${since}`, { cache: 'no-store' });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The browser opens a two-way stream, sends "ping" and reads the echo. This is how the engine sends its reliable
+ * traffic, so the game needs it. Each step is logged so a hang shows where it stops.
+ */
+async function bidiCheck(transport, step) {
+  step('opening a two-way stream…');
+  const stream = await transport.createBidirectionalStream();
+  step('two-way stream opened');
+  const writer = stream.writable.getWriter();
+  await writer.write(new TextEncoder().encode('ping'));
+  step('sent "ping"');
+  await writer.close();
+  step('closed the sending side');
+  const reader = stream.readable.getReader();
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += new TextDecoder().decode(value);
+  }
+  step(`echo "${text}"`);
+  return text === 'ping';
+}
+
+/** A datagram there and back. Datagrams need no stream credit. */
+async function datagramCheck(transport, step) {
+  const datagrams = transport.datagrams;
+  if (!datagrams) {
+    step('no datagrams on this transport');
+    return false;
+  }
+  const writable = typeof datagrams.createWritable === 'function' ? datagrams.createWritable() : datagrams.writable;
+  const writer = writable.getWriter();
+  const reader = datagrams.readable.getReader();
+  try {
+    await writer.write(new TextEncoder().encode('dgram'));
+    step('sent a datagram');
+    const { value } = await reader.read();
+    step(`datagram echo "${new TextDecoder().decode(value)}"`);
+    return true;
+  } finally {
+    reader.releaseLock();
+    writer.releaseLock();
+  }
+}
+
+/** The browser opens a one-way stream; whether it arrived is read from the server log afterwards. */
+async function uniCheck(transport, step) {
+  step('opening a one-way stream…');
+  const stream = await transport.createUnidirectionalStream();
+  step('one-way stream opened');
+  const writer = stream.getWriter();
+  await writer.write(new TextEncoder().encode('one-way'));
+  await writer.close();
+  step('sent "one-way" and closed it');
+  return true;
+}
+
+/** The server opens a stream as soon as the session is ready and sends "hello". */
+async function serverStreamCheck(transport, step) {
+  step('waiting for the server\'s stream…');
+  const streams = transport.incomingBidirectionalStreams.getReader();
+  const { value: stream } = await streams.read();
+  streams.releaseLock();
+  step('the server\'s stream arrived');
+  const reader = stream.readable.getReader();
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += new TextDecoder().decode(value);
+  }
+  step(`received "${text}"`);
+  serverStream = stream;
+  return text === 'hello';
+}
+
+/** The stream the server opened, kept for the reply check. */
+let serverStream = null;
+
+/**
+ * The browser writes back on the stream the server opened. If this works while the browser cannot open streams, the
+ * game could have the server open its stream. Whether it arrived is read from the server log afterwards.
+ */
+async function replyCheck(transport, step) {
+  if (!serverStream) throw new Error('no stream from the server to reply on');
+  const writer = serverStream.writable.getWriter();
+  step('sending "reply"…');
+  await writer.write(new TextEncoder().encode('reply'));
+  await writer.close();
+  step('sent "reply" and closed it');
+  return true;
+}
+
+/** Checks that only pass once the server log shows the data arrived, by the phase the server logs. */
+const CONFIRMED_BY_SERVER = { uni: 'uni-stream', reply: 'server-stream-reply' };
+
+const CHECKS = [
+  { key: 'bidi', name: 'Two-way stream from the browser (the game needs this)', run: bidiCheck },
+  { key: 'datagram', name: 'Datagram there and back', run: datagramCheck },
+  { key: 'uni', name: 'One-way stream from the browser', run: uniCheck },
+  { key: 'server', name: 'Stream opened by the server', run: serverStreamCheck },
+  { key: 'reply', name: 'Browser replies on the server\'s stream', run: replyCheck },
+];
+
+/** Connects with the pinned certificate, the way the engine does, then runs each check with its own time limit. */
+async function connectTest(url, hashBase64) {
+  const test = newTest('connect', 'Connect the way the game does (pinned certificate)');
+  test.checks = {};
+  serverStream = null;
+  if (typeof WebTransport !== 'function') {
+    test.outcome = 'fail';
+    test.detail = 'This browser has no WebTransport here.';
+    renderTest(test);
+    return test;
+  }
+  let transport;
+  try {
+    transport = new WebTransport(url, { serverCertificateHashes: [{ algorithm: 'sha-256', value: base64ToBytes(hashBase64) }] });
+    test.step('constructed');
+  } catch (error) {
+    test.threw = true;
+    test.outcome = 'fail';
+    test.detail = `The constructor threw: ${describe(error)}`;
+    renderTest(test);
+    return test;
+  }
+  transport.closed.then(
+    (info) => test.step(`session closed: ${JSON.stringify(info ?? {})}`),
+    (error) => test.step(`session closed with error: ${describe(error)}`),
+  );
+  const ready = await settle(transport.ready, READY_TIMEOUT_MS);
+  if (ready.timeout) {
+    test.timedOut = true;
+    test.step(`ready still pending after ${READY_TIMEOUT_MS} ms`);
+    test.outcome = 'fail';
+    test.detail = `ready never settled within ${READY_TIMEOUT_MS / 1000} s.`;
+    try { transport.close(); } catch { /* closing a pending transport may throw */ }
+    renderTest(test);
+    return test;
+  }
+  if (ready.error) {
+    test.rejected = true;
+    test.step(`ready rejected: ${describe(ready.error)}`);
+    test.outcome = 'fail';
+    test.detail = `ready rejected: ${describe(ready.error)}`;
+    renderTest(test);
+    return test;
+  }
+  test.ready = true;
+  test.step('ready');
+  for (const prop of ['protocol', 'reliability', 'congestionControl']) {
+    if (transport[prop] !== undefined && transport[prop] !== '') test.step(`${prop} = ${transport[prop]}`);
+  }
+  test.outcome = 'running';
+  renderTest(test);
+
+  for (const check of CHECKS) {
+    const row = newTest(check.key, check.name);
+    const result = await settle(check.run(transport, row.step), ECHO_TIMEOUT_MS);
+    if (result.timeout) row.step(`stopped here: nothing after ${ECHO_TIMEOUT_MS / 1000} s`);
+    if (result.error) row.step(`failed: ${describe(result.error)}`);
+    const ok = result.value === true;
+    // A one-way stream only counts once the server log shows it arrived; run() fills that in.
+    row.outcome = ok ? (CONFIRMED_BY_SERVER[check.key] ? 'running' : 'pass') : 'fail';
+    renderTest(row);
+    test.checks[check.key] = { ok, row };
+  }
+  transport.close({ closeCode: 0, reason: 'probe done' });
+  test.outcome = test.checks.bidi.ok ? 'pass' : 'fail';
+  test.detail = test.checks.bidi.ok ? 'Connected, and the game\'s kind of stream works.' : 'Connected, but the two-way stream did not work.';
+  renderTest(test);
+  return test;
+}
+
+/**
+ * One plain answer from what the browser saw and what the server logged for the same connect. A connect the server
+ * never saw cannot be split further from the browser side: a refused certificate and a closed port give the same
+ * "Opening handshake failed" error, so the firewall state decides which one to suggest first.
+ */
+function verdictFor(env, hashTest, server) {
+  const phases = server ? server.events.map((e) => e.phase).filter(Boolean) : null;
+  const apple = /iPhone|iPad|iPod/.test(env.userAgent);
+  if (!env.isSecureContext) {
+    return { ok: false, title: 'Not a secure context',
+      text: 'WebTransport only runs on https pages. Open the probe with the trycloudflare.com address from the dashboard.' };
+  }
+  if (env.webTransport !== 'function') {
+    return { ok: false, title: 'No WebTransport in this browser',
+      text: apple
+        ? 'iOS and iPadOS before 26 have none. On 26 or later, look for a WebTransport switch under Settings → Apps → Safari → Advanced → Feature Flags, turn it on and run again.'
+        : 'This browser cannot reach a game server at all.' };
+  }
+  if (hashTest.ready) {
+    const c = hashTest.checks;
+    const works = [];
+    const broken = [];
+    for (const [key, label] of [['bidi', 'two-way streams from the browser'], ['datagram', 'datagrams'],
+      ['uni', 'one-way streams from the browser'], ['server', 'streams opened by the server'], ['reply', 'replies on a stream the server opened']]) {
+      (c[key]?.ok ? works : broken).push(label);
+    }
+    const list = (items) => items.length ? items.join(', ') : 'nothing';
+    if (c.bidi?.ok) {
+      return { ok: true, title: 'Works: this browser connects to the game-server stack',
+        text: `Working: ${list(works)}.${broken.length ? ` Not working: ${list(broken)}.` : ''}` };
+    }
+    if (c.reply?.ok) {
+      return { ok: false, title: 'The browser cannot open streams, but can use one the server opens',
+        text: `Working: ${list(works)}. Not working: ${list(broken)}. The engine has the browser open its stream, so the game `
+          + 'cannot connect as it is. A stream the server opens carries data both ways, so the engine could have the server open '
+          + 'it instead. The browser seems to wait for stream credit (WT_MAX_STREAMS) that this server never sends.' };
+    }
+    return { ok: false, title: c.datagram?.ok ? 'Session opens, but streams do not work' : 'Session opens, but no data gets through',
+      text: `Working: ${list(works)}. Not working: ${list(broken)}. The game sends all its reliable traffic on a two-way stream, `
+        + 'so it cannot play. '
+        + (c.datagram?.ok
+          ? 'Datagrams need no stream credit and streams do, so this fits the theory that the browser waits for '
+            + 'WebTransport flow-control messages (such as WT_MAX_STREAMS) that this server never sends.'
+          : '') };
+  }
+  if (hashTest.threw) {
+    return { ok: false, title: 'The browser refused the connect options', text: hashTest.detail };
+  }
+  if (!server) {
+    return { ok: false, title: 'Failed', text: `${hashTest.detail} (No server log to compare: this page is not served by the probe server.)` };
+  }
+  if (phases.includes('ready')) {
+    return { ok: false, title: hashTest.timedOut ? 'Protocol mismatch' : 'The browser dropped a session the server accepted',
+      text: hashTest.timedOut
+        ? 'The server accepted the session, but the browser never finished opening it. That fits the WebTransport draft / flow-control capsule theory.'
+        : `The server accepted the session, but the browser refused it: ${hashTest.detail}` };
+  }
+  if (phases.includes('connect')) {
+    return { ok: false, title: 'The server could not finish the session',
+      text: 'The request reached the server, but the session failed there. The server log on the computer says why.' };
+  }
+  const network = 'the phone is on the same Wi-Fi as the computer (not mobile data, a guest network or a VPN)';
+  if (server.firewall === 'missing') {
+    return { ok: false, title: 'Blocked by the computer\'s firewall (most likely)',
+      text: `The server never saw a request, and Windows drops UDP ${CONFIG.wtPort} until a rule lets it in. `
+        + `Press "Open the firewall" on the computer's dashboard, check that ${network}, then run again.` };
+  }
+  if (hashTest.timedOut) {
+    return { ok: false, title: 'The phone cannot reach this computer',
+      text: `Nothing arrived on UDP ${CONFIG.wtPort} within ${READY_TIMEOUT_MS / 1000} s. Check that ${network}.` };
+  }
+  return { ok: false, title: 'Refused before the server saw a request',
+    text: `The browser gave up at once (${hashTest.detail}) and the server logged nothing. With the firewall open and ${network}, `
+      + 'the likely cause is that this browser does not accept the pinned certificate (serverCertificateHashes).' };
+}
+
+function showVerdict(verdict) {
+  const el = $('verdict');
+  el.className = `card ${verdict.ok ? 'ok' : 'bad'}`;
+  el.innerHTML = `<h2 class="${verdict.ok ? 'ok' : 'bad'}">${escapeHtml(verdict.title)}</h2><p>${escapeHtml(verdict.text)}</p>`;
+}
+
+async function run() {
+  $('run').disabled = true;
+  $('tests').innerHTML = '';
+  $('verdict').className = 'card wait';
+  $('verdict').innerHTML = '<h2>Testing…</h2><p>This takes up to 30 seconds.</p>';
+  $('status').textContent = '';
+  const env = environment();
+  showEnvironment(env);
+  const url = $('url').value.trim();
+  const hash = $('hash').value.trim();
+
+  const before = await serverEvents(Number.MAX_SAFE_INTEGER);
+  const hashTest = await connectTest(url, hash);
+  await sleep(300);
+  const during = before ? await serverEvents(before.last) : null;
+  for (const [key, phase] of Object.entries(CONFIRMED_BY_SERVER)) {
+    const check = hashTest.checks?.[key];
+    if (!check?.ok) continue;
+    // The browser sent it; it only counts if the server got it.
+    check.ok = Boolean(during?.events.some((e) => e.phase === phase));
+    check.row.step(check.ok ? 'the server received it' : 'the server never received it');
+    check.row.outcome = check.ok ? 'pass' : 'fail';
+    renderTest(check.row);
+  }
+
+  const verdict = verdictFor(env, hashTest, during);
+  showVerdict(verdict);
+  lastReport = {
+    verdict: verdict.title,
+    explanation: verdict.text,
+    environment: env,
+    target: url,
+    serverSaw: during ? during.events.map((e) => e.text) : 'not available',
+    firewall: during ? during.firewall : 'unknown',
+    tests: [hashTest, ...Object.values(hashTest.checks ?? {}).map((c) => c.row)]
+      .map(({ name, outcome, detail, steps }) => ({ name, outcome, detail, steps })),
+  };
+  try {
+    const res = await fetch('report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(lastReport) });
+    $('status').textContent = res.ok ? 'The result is on the computer\'s dashboard too.' : `Could not send the result to the computer (${res.status}).`;
+  } catch (error) {
+    $('status').textContent = `Could not send the result to the computer: ${describe(error)}`;
+  }
+  $('run').disabled = false;
+}
+
+$('run').addEventListener('click', () => void run());
+$('copy').addEventListener('click', async () => {
+  const text = JSON.stringify(lastReport ?? { environment: environment() }, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    $('status').textContent = 'Report copied.';
+  } catch {
+    $('status').textContent = text;
+  }
+});
+
+void run();
+</script>
+</body>
+</html>
