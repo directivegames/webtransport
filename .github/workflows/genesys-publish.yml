@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish to npm (otherwise build and pack only)'
+        description: 'Stage the release on npm for approval (otherwise build and pack only)'
         type: boolean
         default: false
 
@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write  # npm trusted publishing (OIDC): no token secret
+      id-token: write  # npm trusted publishing (OIDC): no token secret, staged publishing only
     defaults:
       run:
         working-directory: transports/http3-quiche
@@ -90,7 +90,9 @@ jobs:
           ls -la build_*/Release
       - name: Pack
         run: npm pack --dry-run
-      - name: Publish
+      # The trusted publisher only allows staged publishing: the release goes live once a maintainer approves it
+      # with 2FA on npmjs.com or with `npm stage approve <stage-id>` (`npm stage list` shows the id).
+      - name: Stage publish
         if: inputs.publish
-        run: npm publish --access public --tag latest
+        run: npm stage publish --access public --tag latest
 # !WITH_GENESYS
