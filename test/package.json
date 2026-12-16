@@ -1,6 +1,6 @@
 {
   "name": "@fails-components/webtransport-tests",
-  "version": "1.6.12",
+  "version": "1.6.14",
   "description": "An automated test for the webtransport component",
   "exports": {
     ".": {
@@ -58,11 +58,11 @@
     "chai-as-promised": "^7.1.1",
     "debug": "^4.3.4",
     "dirty-chai": "^2.0.1",
-    "esbuild": "^0.28.1",
+    "esbuild": "^0.28.2",
     "execa": "^6.1.0",
     "express": "^5.2.1",
     "mocha": "^11.3.0",
-    "node-forge": "^1.4.1",
+    "node-forge": "^1.4.4",
     "playwright-core": "1.65.1",
     "playwright-test": "^15.0.1",
     "uint8arrays": "^4.0.2"
